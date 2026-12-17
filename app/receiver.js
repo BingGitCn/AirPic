@@ -1,334 +1,343 @@
-// app/receiver.js — PC side: pick folder, listen on PeerJS, render QR,
-// receive files into the folder, and (bidirectional) send files to the phone.
-import * as lib from './lib.js?v=24';
-import { t, getLang } from './i18n.js?v=24';
+// app/receiver.js — computer side: show the QR, run the conversation, and decide where
+// incoming files land (the Downloads folder by default, or a folder the user picked).
+import * as lib from './lib.js?v=25';
+import { t } from './i18n.js?v=25';
+import { Stream, Outbox, Inbox, toast } from './chat.js?v=25';
 
-let dirHandle = null;
 let peer = null;
-let receivedCount = 0;
-let activeConn = null;
+let link = null;
 let currentUrl = '';
+let connState = 'preparing';
+let brokerRetries = 0;
+let retryTimer = 0;
+let joinTimer = 0;
 
-let current = null;          // the file currently being written
-let processChain = Promise.resolve();  // serializes meta → chunks → end per connection
-let pendingDirName = null;   // name shown on the reconnect button (perm pending)
+let saveMode = 'download';    // 'download' | 'folder'
+let dirHandle = null;         // a folder chosen earlier (permission may still be pending)
+let folderReady = false;      // we can write to dirHandle right now
+let fallbackNoted = false;
+
+let stream;
+let outbox;
+let inbox;
+let ui = {};
+
+const BROKER_MAX = 8;
+const JOIN_TIMEOUT = 12000;
 
 export async function initReceiver() {
-  const pickBtn = lib.$('#pick-btn');
-  const changeBtn = lib.$('#change-btn');
-  const reconnectBtn = lib.$('#reconnect-btn');
-  const newCodeBtn = lib.$('#new-code-btn');
-  const copyLinkBtn = lib.$('#copy-link-btn');
-  const folderName = lib.$('#folder-name');
-  const unsupported = lib.$('#unsupported');
-  const sendState = lib.$('#send-state');
-  const fileFolder = lib.$('#file-folder');
+  ui = {
+    qr: lib.$('#qr-canvas'),
+    status: lib.$('#pc-status'),
+    regenerate: lib.$('#regenerate-btn'),
+    copyLink: lib.$('#copy-link-btn'),
+    chatSub: lib.$('#chat-sub'),
+    radios: lib.$$('input[name="save-mode"]'),
+    folderOption: lib.$('#save-folder-option'),
+    folderPicker: lib.$('#folder-picker'),
+    folderLine: lib.$('#folder-line'),
+    folderName: lib.$('#folder-name'),
+    pickBtn: lib.$('#pick-btn'),
+    changeBtn: lib.$('#change-btn'),
+    unsupported: lib.$('#save-unsupported'),
+    permBanner: lib.$('#perm-banner'),
+    permText: lib.$('#perm-text'),
+    permBtn: lib.$('#perm-btn'),
+    form: lib.$('#pc-form'),
+    fileBtn: lib.$('#pc-file-btn'),
+    fileInput: lib.$('#pc-file-input'),
+    textInput: lib.$('#pc-text-input'),
+    sendBtn: lib.$('#pc-send-btn'),
+    dropOverlay: lib.$('#drop-overlay'),
+  };
 
-  // --- browser support ---
-  if (!lib.fsSupported) {
-    lib.show(unsupported);
-    lib.hide(pickBtn);
-    lib.hide(reconnectBtn);
-    lib.hide(changeBtn);
-    lib.hide(newCodeBtn);
-  }
+  stream = new Stream(lib.$('#pc-stream'));
+  outbox = new Outbox({ stream, getLink: () => link });
+  inbox = new Inbox({ stream, makeSink, doneLabel, onDone, saveLabel: () => t('msg.downloadAgain') });
 
-  // --- folder UI state helpers ---
-  function setFolder(handle) {
-    dirHandle = handle;
-    pendingDirName = null;
-    lib.hide(reconnectBtn);
-    folderName.textContent = t('folder.chosen', getLang(), { name: handle.name });
-    fileFolder.textContent = t('file.folder', getLang(), { name: handle.name });
-    lib.hide(pickBtn);
-    lib.show(changeBtn);
-  }
-  function refreshFolderUI() {
-    if (dirHandle) {
-      folderName.textContent = t('folder.chosen', getLang(), { name: dirHandle.name });
-      fileFolder.textContent = t('file.folder', getLang(), { name: dirHandle.name });
-      lib.hide(pickBtn);
-      lib.show(changeBtn);
-      lib.hide(reconnectBtn);
-    } else {
-      folderName.textContent = t('folder.empty', getLang());
-      fileFolder.textContent = t('file.folder.empty', getLang());
-      lib.show(pickBtn);
-      lib.hide(changeBtn);
-      if (pendingDirName) {
-        lib.show(reconnectBtn);
-        reconnectBtn.textContent = `${t('folder.reconnect', getLang())} · ${pendingDirName}`;
-      }
-    }
-  }
-  async function chooseFolder() {
-    try { setFolder(await lib.pickDirectory()); } catch (e) { /* cancelled */ }
-  }
+  bindSaveSettings();
+  bindComposer();
+  bindDragAndPaste();
 
-  // --- restore previously granted folder ---
-  if (lib.fsSupported) {
-    const stored = await lib.getStoredDir();
-    if (stored) {
-      let perm = 'prompt';
-      try { perm = await stored.queryPermission({ mode: 'readwrite' }); } catch {}
-      if (perm === 'granted') {
-        setFolder(stored);
-      } else {
-        pendingDirName = stored.name;
-        lib.show(reconnectBtn);
-        reconnectBtn.textContent = `${t('folder.reconnect', getLang())} · ${stored.name}`;
-      }
-    }
-  }
-
-  // --- actions ---
-  pickBtn.addEventListener('click', chooseFolder);
-  changeBtn.addEventListener('click', chooseFolder);
-  reconnectBtn.addEventListener('click', async () => {
-    const stored = await lib.getStoredDir();
-    if (!stored) return;
-    const ok = await lib.verifyPermission(stored, true).catch(() => false);
-    if (ok) setFolder(stored);
-  });
-  newCodeBtn.addEventListener('click', () => {
-    try { peer && peer.destroy && peer.destroy(); } catch {}
-    current = null;
-    startListening();
-  });
-
-  // copy pairing link
-  copyLinkBtn.addEventListener('click', async () => {
+  ui.copyLink.addEventListener('click', async () => {
     if (!currentUrl) return;
     try {
       await navigator.clipboard.writeText(currentUrl);
-      const orig = copyLinkBtn.textContent;
-      copyLinkBtn.textContent = t('link.copied', getLang());
-      setTimeout(() => { copyLinkBtn.textContent = orig; }, 1600);
-    } catch (e) { /* clipboard blocked */ }
+      toast(t('pc.copied'));
+    } catch { /* clipboard blocked */ }
   });
+  ui.regenerate.addEventListener('click', () => { brokerRetries = 0; startListening(); });
+  document.addEventListener('langchange', refreshTexts);
 
-  // --- PC → phone sending: drop / pick / paste ---
-  const drop = lib.$('#drop');
-  const fileInput = lib.$('#pc-file-input');
-
-  drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); });
-  drop.addEventListener('dragleave', () => drop.classList.remove('over'));
-  drop.addEventListener('drop', (e) => {
-    e.preventDefault();
-    drop.classList.remove('over');
-    sendToPhone([...(e.dataTransfer ? e.dataTransfer.files : [])]);
-  });
-  fileInput.addEventListener('change', () => {
-    sendToPhone([...(fileInput.files || [])]);
-    fileInput.value = '';
-  });
-  document.addEventListener('paste', (e) => {
-    const files = [...(e.clipboardData ? e.clipboardData.files : [])];
-    if (files.length) sendToPhone(files);
-  });
-
-  function sendToPhone(files) {
-    if (!activeConn || !activeConn.open) return;   // send-state already shows the idle hint
-    for (const f of files) {
-      const node = addActivity('out', f.name || 'file');
-      lib.sendFile(activeConn, f, (got, total, start) => updateActivity(node, got, total, start))
-        .then(() => markActivityDone(node));
-    }
-  }
-
-  function setSendState(connected) {
-    sendState.textContent = t(connected ? 'send.active' : 'send.idle', getLang());
-  }
-
-  refreshFolderUI(); // initial folder / file-folder state
   startListening();
-
-  // --- refresh dynamic text on language change ---
-  document.addEventListener('langchange', () => {
-    setStatus(currentPeerState);
-    refreshFolderUI();
-    updateReceivedCount();
-    setSendState(!!(activeConn && activeConn.open));
-  });
+  await restoreFolder();
+  refreshTexts();
 }
 
-// ---------------- activity list (both directions) ----------------
-function addActivity(dir, name) {
-  const node = lib.el(`
-    <div class="act" data-dir="${dir}">
-      <span class="act-tag">${t(dir === 'in' ? 'act.in' : 'act.out', getLang())}</span>
-      <span class="act-name"></span>
-      <span class="act-meta"></span>
-      <span class="act-bar"><span class="act-fill"></span></span>
-    </div>`);
-  node.querySelector('.act-name').textContent = name;
-  lib.$('#activity').prepend(node);
-  return node;
+const connected = () => !!(link && link.open);
+
+function setState(state) {
+  connState = state;
+  refreshTexts();
 }
 
-function updateActivity(node, got, total, startMs) {
-  const bar = node.querySelector('.act-fill');
-  if (bar) bar.style.width = (total > 0 ? Math.min(100, (got / total) * 100) : 0).toFixed(1) + '%';
-  const now = performance.now();
-  if (now - (node._lastMeta || 0) > 120) {
-    node._lastMeta = now;
-    const meta = node.querySelector('.act-meta');
-    if (!meta) return;
-    const ms = now - startMs;
-    meta.textContent = lib.fmtRate(got, ms) + (got < total ? ' · ' + lib.fmtEta(total - got, got, ms) : '');
+function refreshTexts() {
+  const state = connState;
+  ui.status.dataset.state = state;
+  ui.status.textContent = t('pc.status.' + state);
+  ui.regenerate.hidden = state !== 'error';
+  const sub = state === 'connected' ? 'connected' : state === 'disconnected' ? 'disconnected' : 'waiting';
+  ui.chatSub.dataset.state = state === 'connected' ? 'on' : 'off';
+  ui.chatSub.textContent = t('chat.sub.' + sub);
+  if (state === 'connected') {
+    stream.setEmpty(t('chat.empty.connected.title'), t('chat.empty.connected.body'));
+  } else {
+    stream.setEmpty(t('chat.empty.waiting.title'), t('chat.empty.waiting.body'),
+      [t('chat.hint.drop'), t('chat.hint.paste'), t('chat.hint.text')]);
   }
+  ui.textInput.placeholder = t('chat.placeholder');
+  renderSaveUI();
 }
 
-function markActivityDone(node) {
-  if (!node) return;
-  node.classList.add('done');
-  const fill = node.querySelector('.act-fill');
-  if (fill) fill.style.width = '100%';
-  const meta = node.querySelector('.act-meta');
-  if (meta) meta.textContent = '✓';
-}
-
-let currentPeerState = 'waiting';
-function setStatus(state) {
-  currentPeerState = state;
-  const el = lib.$('#qr-status');
-  if (!el) return;
-  el.dataset.state = state;
-  el.textContent = t('status.' + state, getLang());
-}
-
-function updateReceivedCount() {
-  const el = lib.$('#received-count');
-  if (!el) return;
-  el.textContent = receivedCount ? t('received.count', getLang(), { n: receivedCount }) : '';
-}
-
-function startListening(attempt = 0) {
+// ---------------- listening for the phone ----------------
+function startListening() {
+  clearTimeout(retryTimer);
+  clearTimeout(joinTimer);
+  if (link) link.close();
+  if (peer) { try { peer.destroy(); } catch {} }
   const roomId = lib.genRoomId();
   currentUrl = lib.roomUrl(roomId);
-  lib.renderQr(lib.$('#qr-canvas'), currentUrl);
-  setStatus('waiting');
+  lib.renderQr(ui.qr, currentUrl);
+  setState(brokerRetries ? 'retrying' : 'preparing');
 
-  peer = lib.newPeer(roomId);
-
-  peer.on('open', () => { /* registered with broker */ });
-
-  peer.on('connection', (conn) => setupConnection(conn));
-
-  peer.on('disconnected', () => {
-    try { peer.reconnect(); } catch {}
-  });
-
-  peer.on('error', (err) => {
-    console.warn('[AirPic peer error]', err && err.type, err && err.message);
-    const type = err && err.type;
-    if (type === 'unavailable-id' || type === 'network' || type === 'server-error' || type === 'socket-error') {
-      try { peer.destroy(); } catch {}
-      setTimeout(() => startListening(attempt + 1), 900);
-    } else if (type === 'peer-unavailable') {
-      // stale id from a phone — ignore
-    } else {
-      setStatus('error');
-    }
-  });
-}
-
-function setupConnection(conn) {
-  activeConn = conn;
-  processChain = Promise.resolve();
-  if (conn.dataChannel) {
-    try { conn.dataChannel.binaryType = 'arraybuffer'; } catch {}
-  }
-
-  const openTimer = setTimeout(() => {
-    if (!conn.open) setStatus('network'); // scanned, but the data channel never opened (likely different network)
-  }, 6000);
-  conn.on('open', () => {
-    clearTimeout(openTimer);
-    setStatus('connected');
-    setSendState(true);
-  });
-  conn.on('data', (data) => handle(conn, data));
-  conn.on('close', () => {
-    setStatus('waiting');
-    current = null;
-    activeConn = null;
-    setSendState(false);
-  });
-  conn.on('error', (e) => { console.warn('[AirPic conn error]', e); setStatus('error'); });
-}
-
-// Ordered processing: async 'meta' finishes before the first chunk is written.
-function handle(conn, data) {
-  processChain = processChain.then(async () => {
-    if (data instanceof ArrayBuffer) {
-      writeChunk(data);
-      return;
-    }
-    if (ArrayBuffer.isView(data)) {
-      writeChunk(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
-      return;
-    }
-    if (data && typeof data === 'object') {
-      if (data.t === 'meta') return await startFile(conn, data);
-      if (data.t === 'end') return await endFile(conn, data.id);
-      if (data.t === 'ack' || data.t === 'nack') lib.routeAck(data.id);
-    }
-  }).catch((e) => console.warn('[AirPic process error]', e));
-}
-
-async function startFile(conn, msg) {
-  if (!dirHandle) {
-    current = null;
-    lib.safeSend(conn, { t: 'nack', id: msg.id, reason: 'no-folder' });
+  try {
+    peer = lib.newPeer(roomId);
+  } catch {
+    setState('error');
     return;
   }
-  try {
-    const handle = await lib.uniqueFileHandle(dirHandle, lib.sanitizeName(msg.name));
-    const writable = await handle.createWritable();
-    current = {
-      id: msg.id,
-      name: handle.name,
-      size: msg.size || 0,
-      got: 0,
-      writable,
-      chain: Promise.resolve(),
-      start: performance.now(),
-      node: addActivity('in', handle.name),
-    };
-    setStatus('receiving');
-  } catch (e) {
-    console.warn('[AirPic write open failed]', e);
-    lib.safeSend(conn, { t: 'nack', id: msg.id, reason: 'write-failed' });
-    current = null;
-  }
-}
+  const me = peer;
 
-function writeChunk(buf) {
-  const c = current;
-  if (!c) return;
-  c.got += buf.byteLength;
-  updateActivity(c.node, c.got, c.size, c.start);
-  c.chain = c.chain.then(() => c.writable.write(buf)).catch((e) => {
-    console.warn('[AirPic write chunk failed]', e);
+  me.on('open', () => {
+    if (peer !== me) return;
+    brokerRetries = 0;
+    if (!(link && link.open)) setState('waiting');
+  });
+  me.on('connection', (conn) => { if (peer === me) attach(conn); });
+  // The broker link can blip. Say so instead of showing "waiting" over a code nobody can reach.
+  me.on('disconnected', () => {
+    if (peer !== me || me.destroyed) return;
+    if (!(link && link.open)) setState('retrying');
+    try { me.reconnect(); } catch {}
+    const back = setInterval(() => {
+      if (peer !== me || me.destroyed) return clearInterval(back);
+      if (me.open) {
+        clearInterval(back);
+        if (!(link && link.open)) setState('waiting');
+      }
+    }, 1000);
+  });
+  me.on('error', (err) => {
+    if (peer !== me) return;
+    const type = err && err.type;
+    console.warn('[AirPic peer error]', type, err && err.message);
+    if (type === 'peer-unavailable') return;      // a phone dialled a code that no longer exists
+    if (type === 'unavailable-id' || type === 'network' || type === 'server-error'
+      || type === 'socket-error' || type === 'socket-closed') {
+      if (link && link.open) return;              // an open transfer no longer depends on the broker
+      try { me.destroy(); } catch {}
+      brokerRetries += 1;
+      if (brokerRetries > BROKER_MAX) { setState('error'); return; }
+      setState('retrying');
+      retryTimer = setTimeout(startListening, Math.min(6000, 700 * brokerRetries));
+    }
   });
 }
 
-async function endFile(conn, id) {
-  const c = current;
-  if (!c || c.id !== id) return;
-  current = null;
+function attach(conn) {
+  // One conversation at a time: the newest phone takes over. Its predecessor's close is not announced —
+  // from the user's point of view the conversation simply continues.
+  if (link) {
+    const old = link;
+    link = null;
+    old.close();
+  }
+  clearTimeout(joinTimer);
+  const l = new lib.Link(conn, {
+    onStart: (meta) => inbox.onStart(meta),
+    onProgress: (meta, got) => inbox.onProgress(meta, got),
+    onDone: (meta, ok, result) => inbox.onDone(meta, ok, result),
+    onText: (text) => stream.text('them', text),
+    onClose: () => {
+      if (link !== l) return;
+      link = null;
+      outbox.interrupt();
+      if (!l.quiet) stream.sys(`${t('chat.sys.disconnected')} ${lib.clock()}`);
+      setState('disconnected');
+    },
+  });
+  link = l;
+  setState('joining');
+  joinTimer = setTimeout(() => {
+    if (conn.open) return;
+    l.quiet = true;                               // it never opened — "disconnected" would be misleading
+    l.close();
+    setState('network');                          // scanned, but the data channel never opened
+    setTimeout(() => { if (connState === 'network') setState('waiting'); }, 8000);
+  }, JOIN_TIMEOUT);
+  conn.on('open', () => {
+    clearTimeout(joinTimer);
+    setState('connected');
+    stream.sys(`${t('chat.sys.connected')} ${lib.clock()}`);
+    outbox.resume();
+  });
+}
+
+// ---------------- where incoming files land ----------------
+async function makeSink(meta) {
+  if (saveMode === 'folder' && dirHandle && folderReady) {
+    try {
+      return await fileSink(meta);
+    } catch { /* permission lost mid-session — fall through to a download */ }
+  } else if (saveMode === 'folder' && !fallbackNoted) {
+    fallbackNoted = true;
+    stream.sys(t('chat.sys.fallback'));
+  }
+  return lib.memorySink(meta.mime);
+}
+
+// Streams the transfer straight into a new file inside the chosen folder.
+async function fileSink(meta) {
+  const handle = await lib.uniqueFileHandle(dirHandle, lib.sanitizeName(meta.name));
+  const writable = await handle.createWritable();
+  return {
+    write: (buf) => writable.write(buf),
+    commit: async () => { await writable.close(); return { where: 'folder', name: handle.name, handle }; },
+    abort: async () => {
+      try {
+        await writable.abort();
+        await dirHandle.removeEntry(handle.name);
+      } catch { /* best effort */ }
+    },
+  };
+}
+
+function doneLabel(result) {
+  return result.where === 'folder' ? t('msg.savedTo', { name: dirHandle.name }) : t('msg.downloaded');
+}
+
+function onDone(meta, result) {
+  if (result.where !== 'folder') lib.downloadBlob(result.blob, lib.sanitizeName(meta.name));
+}
+
+function bindSaveSettings() {
+  for (const r of ui.radios) {
+    r.addEventListener('change', () => { if (r.checked) { saveMode = r.value; renderSaveUI(); } });
+  }
+  ui.pickBtn.addEventListener('click', chooseFolder);
+  ui.changeBtn.addEventListener('click', chooseFolder);
+  ui.permBtn.addEventListener('click', async () => {
+    if (await lib.requestWrite(dirHandle)) {
+      folderReady = true;
+      fallbackNoted = false;
+      renderSaveUI();
+    } else {
+      toast(t('pc.perm.denied'));
+    }
+  });
+}
+
+async function chooseFolder() {
   try {
-    await c.chain;
-    await c.writable.close();
-    receivedCount += 1;
-    updateReceivedCount();
-    markActivityDone(c.node);
-    lib.safeSend(conn, { t: 'ack', id, ok: true });
-    setStatus('connected');
-  } catch (e) {
-    console.warn('[AirPic close failed]', e);
-    lib.safeSend(conn, { t: 'ack', id, ok: false });
-    setStatus('error');
+    dirHandle = await lib.pickDirectory();
+    folderReady = await lib.canWrite(dirHandle);
+    fallbackNoted = false;
+    saveMode = 'folder';
+    renderSaveUI();
+  } catch { /* cancelled, or the browser refused */ }
+}
+
+// A folder picked on an earlier visit is remembered, but its write permission is not.
+async function restoreFolder() {
+  if (!lib.fsSupported) return;
+  const stored = await lib.getStoredDir();
+  if (!stored) return;
+  dirHandle = stored;
+  saveMode = 'folder';
+  folderReady = await lib.canWrite(stored);
+  renderSaveUI();
+}
+
+function renderSaveUI() {
+  for (const r of ui.radios) r.checked = r.value === saveMode;
+  const folderMode = saveMode === 'folder';
+  ui.folderOption.hidden = !lib.fsSupported;
+  ui.unsupported.hidden = lib.fsSupported;
+  ui.folderPicker.hidden = !folderMode;
+  ui.pickBtn.hidden = !folderMode || !!dirHandle;
+  ui.folderLine.hidden = !folderMode || !dirHandle;
+  if (dirHandle) ui.folderName.textContent = dirHandle.name;
+  const needPerm = folderMode && !!dirHandle && !folderReady;
+  ui.permBanner.hidden = !needPerm;
+  if (needPerm) ui.permText.textContent = t('pc.perm.banner', { name: dirHandle.name });
+}
+
+// ---------------- composer, drag & drop, paste ----------------
+function bindComposer() {
+  ui.fileBtn.addEventListener('click', () => ui.fileInput.click());
+  ui.fileInput.addEventListener('change', () => {
+    sendFiles([...(ui.fileInput.files || [])]);
+    ui.fileInput.value = '';
+  });
+  ui.textInput.addEventListener('input', () => { ui.sendBtn.disabled = !ui.textInput.value.trim(); });
+  ui.form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const text = ui.textInput.value.trim();
+    if (!text) return;
+    if (!connected()) { toast(t('chat.notConnected')); return; }
+    if (link.sendText(text)) {
+      stream.text('me', text);
+      ui.textInput.value = '';
+      ui.sendBtn.disabled = true;
+    }
+  });
+}
+
+function bindDragAndPaste() {
+  let depth = 0;
+  const carriesFiles = (e) => !!(e.dataTransfer && [...e.dataTransfer.types].includes('Files'));
+  window.addEventListener('dragenter', (e) => {
+    if (!carriesFiles(e)) return;
+    e.preventDefault();
+    depth += 1;
+    ui.dropOverlay.hidden = false;
+  });
+  window.addEventListener('dragover', (e) => { if (carriesFiles(e)) e.preventDefault(); });
+  window.addEventListener('dragleave', () => {
+    depth -= 1;
+    if (depth <= 0) { depth = 0; ui.dropOverlay.hidden = true; }
+  });
+  window.addEventListener('drop', (e) => {
+    e.preventDefault();
+    depth = 0;
+    ui.dropOverlay.hidden = true;
+    sendFiles([...((e.dataTransfer && e.dataTransfer.files) || [])]);
+  });
+  // Pasting a file or screenshot anywhere on the page sends it — that is what this page is for.
+  document.addEventListener('paste', (e) => {
+    const list = [...((e.clipboardData && e.clipboardData.files) || [])];
+    if (list.length) { e.preventDefault(); sendFiles(list); }
+  });
+}
+
+function sendFiles(list) {
+  if (!list.length) return;
+  if (!connected()) { toast(t('chat.notConnected')); return; }
+  for (let f of list) {
+    if (/^image\.(png|jpe?g)$/i.test(f.name)) {
+      // a pasted screenshot arrives as "image.png" — give it a name that sorts by time
+      f = new File([f], `${t('msg.screenshot')} ${lib.stamp()}.${f.name.split('.').pop()}`, { type: f.type });
+    }
+    outbox.add(f);
   }
 }

@@ -1,146 +1,149 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <meta name="theme-color" content="#F4F2EB" />
-  <meta name="description" content="AirPic — phone photos, over a direct local link, into the folder you choose. No app, no install, peer-to-peer over WebRTC." />
-  <title>AirPic · 手机照片 直达文件夹</title>
+  <meta name="theme-color" content="#f6f6f3" />
+  <meta name="description" content="AirPic — 手机和电脑之间点对点直传照片与文件。不装 App、不经过服务器，扫码即用。" />
+  <title>AirPic · 手机 ⇄ 电脑 文件传输</title>
 
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="apple-touch-icon" href="./favicon-180.png" />
-
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link rel="stylesheet"
-    href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,500;0,9..144,600;1,9..144,400;1,9..144,500&family=JetBrains+Mono:wght@400;500&family=Noto+Serif+SC:wght@400;500;600&display=swap" />
-
-  <link rel="stylesheet" href="./styles.css?v=24" />
+  <link rel="stylesheet" href="./styles.css?v=25" />
 </head>
-<body class="role-receiver">
+<body class="role-pc">
 
-  <!-- natural-organic background: cream ground + earthy gradient blobs + paper grain -->
-  <div class="bg" aria-hidden="true">
-    <span class="b1"></span>
-    <span class="b2"></span>
-    <span class="b3"></span>
-  </div>
-
-  <!-- boot diagnostic: shown only if the app fails to start (e.g. opened via file://) -->
   <div id="boot-notice" class="boot-notice" role="alert" hidden></div>
 
-  <!-- top bar -->
-  <header class="bar">
-    <div class="brand">AirPic</div>
-    <button id="lang-toggle" class="lang-toggle" type="button" aria-label="Language">EN</button>
-  </header>
+  <button id="lang-toggle" class="lang-toggle" type="button" data-i18n="lang.toggle">EN</button>
 
-  <!-- ============ RECEIVER (PC) ============ -->
-  <main id="view-receiver" class="view view-receiver">
-    <div class="wrap">
-
-      <div class="title-line">
-        <span class="tagline" data-i18n="tagline">Direct photo transfer · local network</span>
-        <span class="mode-hint" data-i18n="mode.hint">Photos · Files</span>
+  <!-- ============ 电脑端 ============ -->
+  <main id="view-pc" class="app pc">
+    <aside class="side">
+      <div class="side-top">
+        <div class="brand">AirPic</div>
+        <p class="tagline" data-i18n="pc.tagline">手机 ⇄ 电脑，局域网直传</p>
       </div>
 
-      <section class="board" aria-label="workbench">
-        <!-- 1 · scan to connect -->
-        <div class="col-qr">
-          <div class="step-tag"><span class="step-no">1</span><span data-i18n="step.connect">Scan to connect</span></div>
-          <div class="qr-frame">
-            <canvas id="qr-canvas" width="256" height="256" aria-label="QR code"></canvas>
-          </div>
-          <div class="qr-hint" data-i18n="qr.hint">Scan with your phone</div>
-          <div class="status" id="qr-status" data-state="waiting" data-i18n="status.waiting">Waiting for connection</div>
-          <div class="col-links">
-            <button id="new-code-btn" class="btn-quiet" type="button" data-i18n="pairing.new">New pairing code</button>
-            <button id="copy-link-btn" class="btn-quiet" type="button" data-i18n="link.copy">Copy pairing link</button>
-          </div>
+      <section class="block">
+        <h2 class="block-title"><span class="step-no">1</span><span data-i18n="pc.qr.title">用手机扫码连接</span></h2>
+        <div class="qr-wrap">
+          <canvas id="qr-canvas" width="256" height="256" role="img" data-i18n-aria="pc.qr.title"></canvas>
         </div>
+        <div class="status" id="pc-status" data-state="preparing" aria-live="polite">正在准备二维码…</div>
+        <div class="qr-links">
+          <button id="copy-link-btn" class="link-btn" type="button" data-i18n="pc.copyLink">复制连接链接</button>
+          <button id="regenerate-btn" class="link-btn" type="button" data-i18n="pc.regenerate" hidden>重新生成二维码</button>
+        </div>
+      </section>
 
-        <!-- 2 · photos / files -->
-        <div class="col-modes">
-          <div class="mode">
-            <div class="mode-head">
-              <span class="step-no">2</span>
-              <span class="mode-title" data-i18n="mode.photo">Photos</span>
-              <span class="mode-desc" data-i18n="mode.photo.desc">Pick a folder — photos land there</span>
-            </div>
-            <div class="mode-body">
-              <div class="folder-row">
-                <button id="pick-btn" class="btn primary" type="button" data-i18n="folder.select">Choose a folder</button>
-                <button id="change-btn" class="btn-quiet hidden" type="button" data-i18n="folder.change">Change folder</button>
-                <button id="reconnect-btn" class="btn-quiet hidden" type="button" data-i18n="folder.reconnect">Reconnect folder</button>
-              </div>
-              <div class="meta">
-                <span class="folder-name" id="folder-name" data-i18n="folder.empty">No folder chosen yet</span>
-                <span class="received-count mono" id="received-count"></span>
-              </div>
-            </div>
-          </div>
-
-          <div class="mode">
-            <div class="mode-head">
-              <span class="step-no">2</span>
-              <span class="mode-title" data-i18n="mode.file">Files</span>
-              <span class="mode-desc" data-i18n="mode.file.desc">Exchange files both ways</span>
-              <span class="send-state" id="send-state" data-i18n="send.idle">Connects once a phone joins</span>
-            </div>
-            <div class="mode-body">
-              <label class="drop" id="drop">
-                <input id="pc-file-input" type="file" multiple hidden />
-                <span class="drop-hint" data-i18n="send.drop">Drop files · click to choose · paste</span>
-              </label>
-              <span class="file-folder" id="file-folder"></span>
-              <div class="activity" id="activity" aria-live="polite"></div>
-            </div>
+      <section class="block">
+        <h2 class="block-title"><span class="step-no">2</span><span data-i18n="pc.save.title">收到的文件保存到</span></h2>
+        <label class="radio">
+          <input type="radio" name="save-mode" value="download" checked />
+          <span><b data-i18n="pc.save.download">电脑的「下载」文件夹</b><small data-i18n="pc.save.download.desc">所有浏览器都支持</small></span>
+        </label>
+        <label class="radio" id="save-folder-option">
+          <input type="radio" name="save-mode" value="folder" />
+          <span><b data-i18n="pc.save.folder">指定文件夹</b><small data-i18n="pc.save.folder.desc">自动保存 · 需要 Chrome 或 Edge</small></span>
+        </label>
+        <p class="note" id="save-unsupported" data-i18n="pc.save.unsupported" hidden>当前浏览器不支持写入指定文件夹，收到的文件会直接下载。</p>
+        <div class="folder-picker" id="folder-picker" hidden>
+          <button id="pick-btn" class="btn" type="button" data-i18n="pc.save.pick">选择文件夹…</button>
+          <div class="folder-line" id="folder-line" hidden>
+            <span class="folder-name" id="folder-name"></span>
+            <button id="change-btn" class="link-btn" type="button" data-i18n="pc.save.change">更换</button>
           </div>
         </div>
       </section>
 
-      <p class="unsupported hidden" id="unsupported" data-i18n="unsupported">For automatic saving, open in Chrome or Edge.</p>
+      <p class="privacy" data-i18n="privacy">点对点直连 · 文件不经过服务器 · 端到端加密</p>
+    </aside>
 
-      <footer class="mini-foot"><span data-i18n="privacy">No servers. End-to-end encrypted. Direct between devices.</span></footer>
+    <section class="chat">
+      <header class="chat-head">
+        <div class="chat-title" data-i18n="chat.title.pc">文件传输助手</div>
+        <div class="chat-sub" id="chat-sub" data-state="off">等待手机连接</div>
+      </header>
 
-    </div>
+      <div class="stream" id="pc-stream" aria-live="polite"></div>
+
+      <div class="banner" id="perm-banner" hidden>
+        <span class="banner-text" id="perm-text"></span>
+        <button id="perm-btn" class="btn primary" type="button" data-i18n="pc.perm.grant">授权</button>
+      </div>
+
+      <form class="composer" id="pc-form" autocomplete="off">
+        <button id="pc-file-btn" class="icon-btn" type="button" data-i18n-aria="chat.file">
+          <svg class="i" viewBox="0 0 24 24"><path d="M21 12.5l-8.5 8.5a5.5 5.5 0 0 1-7.8-7.8l9-9a3.7 3.7 0 0 1 5.2 5.2l-8.5 8.5a1.8 1.8 0 0 1-2.6-2.6l7.8-7.8"/></svg>
+          <span data-i18n="chat.file">文件</span>
+        </button>
+        <input id="pc-text-input" type="text" autocomplete="off" />
+        <button id="pc-send-btn" class="send-btn" type="submit" data-i18n="chat.send" disabled>发送</button>
+      </form>
+      <input id="pc-file-input" type="file" multiple hidden />
+
+      <div class="drop-overlay" id="drop-overlay" hidden>
+        <div class="drop-box">
+          <svg class="i" viewBox="0 0 24 24"><path d="M12 16V4M7.5 8.5L12 4l4.5 4.5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg>
+          <span data-i18n="chat.drop">松手，发送到手机</span>
+        </div>
+      </div>
+    </section>
   </main>
 
-  <!-- ============ SENDER (PHONE) ============ -->
-  <main id="view-sender" class="view view-sender" hidden>
-    <header class="sender-head">
-      <div class="brand-sm">AirPic</div>
-      <div class="sender-title" data-i18n="sender.title">Send to this computer</div>
-      <div class="sender-status mono" id="sender-status" data-state="connecting" data-i18n="sender.status.connecting">Connecting to the computer…</div>
+  <!-- ============ 手机端 ============ -->
+  <main id="view-phone" class="app phone" hidden>
+    <header class="chat-head">
+      <div class="chat-title" data-i18n="chat.title.phone">发到电脑</div>
+      <div class="chat-sub" id="phone-status" data-state="connecting" aria-live="polite">正在连接电脑…</div>
     </header>
 
-    <div class="sender-actions">
-      <label class="action camera">
-        <input id="camera-input" type="file" accept="image/*" capture="environment" hidden />
-        <span class="action-mark" aria-hidden="true"></span>
-        <span class="action-label" data-i18n="sender.camera">Take photo</span>
-      </label>
-      <label class="action gallery">
-        <input id="gallery-input" type="file" multiple hidden />
-        <span class="action-mark gallery-mark" aria-hidden="true"></span>
-        <span class="action-label" data-i18n="sender.gallery">Pick file</span>
-      </label>
-    </div>
+    <div class="stream" id="phone-stream" aria-live="polite"></div>
 
-    <p class="sender-hint" data-i18n="sender.hint">Shoot or pick — photos fly to the computer.</p>
-    <div class="sent-count mono" id="sent-count"></div>
+    <form class="composer" id="phone-form" autocomplete="off">
+      <div class="conn-banner" id="conn-banner" hidden>
+        <span id="conn-text"></span>
+        <button id="retry-btn" class="btn primary" type="button" data-i18n="phone.retry">重试</button>
+      </div>
+      <div class="attach">
+        <button class="attach-btn" type="button" data-pick="camera">
+          <svg class="i" viewBox="0 0 24 24"><path d="M4 8h3.2l1.6-2.4A1 1 0 0 1 9.6 5h4.8a1 1 0 0 1 .8.6L16.8 8H20a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><circle cx="12" cy="13" r="3.5"/></svg>
+          <span data-i18n="phone.camera">拍摄</span>
+        </button>
+        <button class="attach-btn" type="button" data-pick="gallery">
+          <svg class="i" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="M21 16l-5-5-9 9"/></svg>
+          <span data-i18n="phone.gallery">相册</span>
+        </button>
+        <button class="attach-btn" type="button" data-pick="file">
+          <svg class="i" viewBox="0 0 24 24"><path d="M14 3v5h5"/><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/></svg>
+          <span data-i18n="phone.file">文件</span>
+        </button>
+      </div>
+      <div class="text-row">
+        <input id="phone-text-input" type="text" enterkeyhint="send" autocomplete="off" />
+        <button id="phone-send-btn" class="send-btn" type="submit" data-i18n="chat.send" disabled>发送</button>
+      </div>
+    </form>
 
-    <div class="thumbs" id="thumbs" aria-live="polite"></div>
+    <input id="camera-input" type="file" accept="image/*" capture="environment" hidden />
+    <input id="gallery-input" type="file" accept="image/*,video/*" multiple hidden />
+    <input id="file-input" type="file" multiple hidden />
+  </main>
 
-    <div class="recv-block">
-      <div class="recv-head" data-i18n="recv.title">From computer</div>
-      <div class="recv-list" id="recv-list" aria-live="polite"></div>
+  <!-- ============ 手机误开了电脑端页面 ============ -->
+  <main id="view-needpc" class="app needpc" hidden>
+    <div class="needpc-card">
+      <div class="empty-ico">
+        <svg class="i" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
+      </div>
+      <h1 data-i18n="needpc.title">请在电脑上打开</h1>
+      <p id="needpc-body"></p>
+      <button id="needpc-copy" class="btn primary" type="button" data-i18n="needpc.copy">复制网址</button>
     </div>
   </main>
 
-  <footer class="foot">
-    <span class="mono" data-i18n="footer.note">Same local network · WebRTC direct · Nothing to install</span>
-  </footer>
+  <div id="toast" class="toast" role="status" hidden></div>
 
   <!-- Boot diagnostics (classic script — runs even if ES modules are blocked by file://) -->
   <script>
@@ -148,13 +151,13 @@
       var box = document.getElementById('boot-notice');
       function tell(msg) { if (box) { box.textContent = msg; box.hidden = false; } }
       if (location.protocol === 'file:') {
-        tell('请勿双击 index.html 打开——浏览器会拦截本地脚本，所以页面跑不起来。请用 Chrome / Edge，在地址栏访问 http://localhost:8080/   ·   Do not open index.html by double-click. Open http://localhost:8080/ in Chrome/Edge.');
+        tell('请通过网址访问本页面，不要直接双击打开 index.html。  ·  Open this page through its web address, not by double-clicking index.html.');
         return;
       }
       window.addEventListener('load', function () {
         setTimeout(function () {
           if (!window.__airpicReady) {
-            tell('页面未正常启动。请按 F12 打开控制台，把红色报错复制给我。   ·   App did not start. Press F12, copy the red console errors.');
+            tell('页面没有正常启动。请刷新重试；仍然失败，请换用 Chrome 或 Edge 打开。  ·  The app did not start. Refresh and try again; if it still fails, use Chrome or Edge.');
           }
         }, 2500);
       });
@@ -166,6 +169,6 @@
   <!-- QR generator (UMD, exposes window.qrcode) -->
   <script src="./vendor/qrcode-generator.min.js"></script>
   <!-- app (ES module, deferred) -->
-  <script type="module" src="./app/main.js?v=24"></script>
+  <script type="module" src="./app/main.js?v=25"></script>
 </body>
 </html>
